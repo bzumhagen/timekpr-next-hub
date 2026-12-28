@@ -84,11 +84,27 @@ class TimekprEnforcer:
             log.warning("could not connect to timekprd over DBUS (check group membership / timekprd status)")
         return self._connected
 
+    def _ensure_connected(self) -> bool:
+        """Connect on demand, and reconnect after timekprd went away.
+
+        When a call fails mid-flight (timekprd restarted, the bus dropped
+        it), timekpr's connector clears its own interface, tries once to
+        reconnect, and if timekprd isn't back yet schedules further tries
+        on a GLib timer -- which never fires here, since the agent runs no
+        main loop. Without this check `_connected` stayed
+        True and every later call failed until the agent itself was
+        restarted. The call that hit the dead connection still fails; the
+        next one reconnects."""
+        if self._connected and self._admin._timekprUserAdminDbusInterface is None:
+            log.warning("lost the DBUS connection to timekprd (restarted?) -- reconnecting")
+            self._connected = False
+        return self._connected or self.connect()
+
     def _call(self, dbus_method: str, *args: Any) -> bool:
         """Every write-side DBUS call shares this shape: connect on demand,
         call, and reduce timekpr's own (result, message) reply to a bool.
         `dbus_method` is the name of the method on `timekprAdminConnector`."""
-        if not self._connected and not self.connect():
+        if not self._ensure_connected():
             return False
         result, message = getattr(self._admin, dbus_method)(*args)
         if result != 0:
@@ -101,7 +117,7 @@ class TimekprEnforcer:
         return result == 0
 
     def get_user_observation(self, username: str) -> UserObservation | None:
-        if not self._connected and not self.connect():
+        if not self._ensure_connected():
             return None
 
         result, _message, info = self._admin.getUserConfigurationAndInformation(username, "F")
@@ -261,7 +277,7 @@ class TimekprEnforcer:
         return snapshot
 
     def _user_config(self, username: str) -> dict | None:
-        if not self._connected and not self.connect():
+        if not self._ensure_connected():
             return None
         result, _message, info = self._admin.getUserConfigurationAndInformation(username, "F")
         if result != 0:
@@ -285,7 +301,7 @@ class TimekprEnforcer:
         }
 
     def get_user_list(self) -> list[str]:
-        if not self._connected and not self.connect():
+        if not self._ensure_connected():
             return []
         result, _message, users = self._admin.getUserList()
         if result != 0:

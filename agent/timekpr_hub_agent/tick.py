@@ -57,6 +57,17 @@ MAX_PENDING_SPANS = 200
 # so an over-long value can never be the thing that rejects a whole sync.
 MAX_PUSH_ERROR_LEN = 256
 
+# Delay before the next repair pass after one that had to re-apply
+# something, indexed by how many passes in a row have (UserState.
+# drift_streak - 1). The first repair is re-checked on the very next tick;
+# after that, something on the machine is evidently fighting the agent, and
+# every rewrite is a "policy changed" popup for the user, so back off.
+REPAIR_BACKOFF_S: tuple[int, ...] = (0, 60, 120, 300, 600)
+# Passes in a row after which drift is reported to the hub as well as
+# logged -- a one-off revert is repaired and logged; one that keeps coming
+# back needs an admin to find what's doing it.
+PERSISTENT_DRIFT_STREAK = 3
+
 
 def _canonical_day_str(dt: datetime, tz_name: str) -> str:
     """The agent's own best guess at "today", in the household's timezone
@@ -206,7 +217,13 @@ def run_tick(
                     "activity_state": activity_state,
                 },
                 "policy_version_applied": user_state.policy_version_applied,
-                "policy_revision_applied": user_state.policy_revision_applied,
+                # Empty without a cached payload (a state.json from before
+                # `policy_applied` existed): the hub then resends the
+                # payload, which a matching device applies with zero writes,
+                # and `_repair_drift` has something to check against again.
+                "policy_revision_applied": (
+                    user_state.policy_revision_applied if user_state.policy_applied is not None else ""
+                ),
                 "policy_push_error": user_state.last_policy_push_error,
             }
         )
@@ -303,8 +320,13 @@ def run_tick(
                     user_state.policy_revision_applied = resp_user.get(
                         "policy_revision", user_state.policy_revision_applied
                     )
+                    user_state.policy_applied = policy_payload
+                    user_state.drift_streak = 0
+                    user_state.next_repair_utc = 0.0
                 else:
                     log.warning("%s: policy push failed, will retry next tick", username)
+            else:
+                _repair_drift(enforcer=enforcer, username=username, user_state=user_state, now=now)
 
             _apply_convergence(
                 enforcer=enforcer,
@@ -348,6 +370,11 @@ def run_tick(
         for username, (obs, _force) in observations.items():
             user_state = state.user(username)
             _buffer_unsent_span(user_state, this_tick_spans.get(username))
+            # Not for an observe-only user (the agent must not write at
+            # all), nor one never synced: neither has `last_enforcement`
+            # == "enforce".
+            if user_state.last_enforcement == "enforce":
+                _repair_drift(enforcer=enforcer, username=username, user_state=user_state, now=now)
             _apply_offline_policy(
                 enforcer=enforcer,
                 username=username,
@@ -365,6 +392,73 @@ def run_tick(
         next_poll_ms = min(next_poll_ms * 2, MAX_POLL_MS)
 
     return min(next_poll_ms, MAX_POLL_MS)
+
+
+def _repair_drift(
+    *,
+    enforcer: TimekprEnforcer,
+    username: str,
+    user_state: state_mod.UserState,
+    now: datetime,
+) -> None:
+    """Re-apply `user_state.policy_applied` wherever timekpr no longer
+    holds it.
+
+    The revision gate alone trusts that a policy, once applied, stays
+    applied -- and timekpr's config can be changed under the agent (an
+    admin's `timekpra`, timekpr restoring its own `.bak` copy of a user's
+    config file, another tool). This runs on every tick that brings no new
+    policy, online or offline, and costs one DBUS read when nothing has
+    drifted: `_apply_policy_push` already skips every setting that
+    matches, so a clean pass writes, and notifies, nothing.
+
+    A pass that does have to write is logged with the settings it put
+    back -- the only record of when, and what, something else changed --
+    and backs off per `REPAIR_BACKOFF_S` while drift keeps recurring.
+    """
+    payload = user_state.policy_applied
+    if payload is None:
+        return
+    now_ts = now.timestamp()
+    if now_ts < user_state.next_repair_utc:
+        return
+
+    push = _apply_policy_push(enforcer, username, payload, repair=True)
+    if not push.readable:
+        # Can't tell what drifted, so change nothing and don't count it.
+        return
+
+    if not push.written:
+        if user_state.drift_streak:
+            log.info("%s: timekpr matches the applied policy again", username)
+        user_state.drift_streak = 0
+        user_state.next_repair_utc = 0.0
+        user_state.last_policy_push_error = None
+        return
+
+    user_state.drift_streak += 1
+    delay_s = REPAIR_BACKOFF_S[min(user_state.drift_streak - 1, len(REPAIR_BACKOFF_S) - 1)]
+    user_state.next_repair_utc = now_ts + delay_s
+    drifted = ", ".join(push.written)
+    if user_state.drift_streak >= PERSISTENT_DRIFT_STREAK:
+        log.error(
+            "%s: timekpr keeps losing the applied policy (%d checks in a row) -- re-applied: %s; "
+            "something else on this machine is changing it. Next check in %ds",
+            username,
+            user_state.drift_streak,
+            drifted,
+            delay_s,
+        )
+    else:
+        log.warning("%s: timekpr no longer matched the applied policy -- re-applied: %s", username, drifted)
+
+    if push.failed:
+        error: str | None = ", ".join(push.failed)
+    elif user_state.drift_streak >= PERSISTENT_DRIFT_STREAK:
+        error = f"drift: {drifted}"
+    else:
+        error = None
+    user_state.last_policy_push_error = error[:MAX_PUSH_ERROR_LEN] if error else None
 
 
 def _buffer_unsent_span(user_state: state_mod.UserState, span: dict | None) -> None:

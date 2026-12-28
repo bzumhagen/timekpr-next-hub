@@ -1,7 +1,7 @@
 """Agent persisted state.
 
 Persisted at /var/lib/timekpr-hub-agent/state.json (atomic
-write+fsync+rename), holding the last-known policy, L, R_d, G,
+write+fsync+rename), holding the last-applied policy, L, R_d, G,
 applied_offset, cum_local and day -- everything the agent needs to keep
 enforcing correctly while the hub is unreachable.
 """
@@ -30,6 +30,23 @@ class UserState:
     `SyncUserRequest.policy_revision_applied`'s docstring for why this is a
     separate field from the int version above rather than a replacement for
     it -- both are kept and both only advance on a successful push)."""
+    policy_applied: dict | None = None
+    """The full policy payload last successfully applied -- the one
+    `policy_revision_applied` names. Kept so the agent can keep checking
+    timekpr against it every tick and re-apply whatever no longer matches
+    (tick.py's `_repair_drift`): the revision alone only says what was
+    applied once, not that it is still in place. None (e.g. a state.json
+    from before this field existed) makes the agent report an empty
+    revision, so the hub resends the payload and the cache fills."""
+    drift_streak: int = 0
+    """Consecutive repair passes that found timekpr no longer matching
+    `policy_applied`. Reset by a pass that finds nothing to repair, and by
+    every newly pushed policy."""
+    next_repair_utc: float = 0.0
+    """Wall-clock (epoch seconds) before which no repair pass runs -- the
+    back-off that keeps the agent from rewriting, and timekpr from
+    notifying the user, every tick while something else keeps reverting
+    the same setting."""
     last_enforcement: str = ""  # "enforce", "observe", or "revoked" -- only used to log on transition
     last_policy_push_error: str | None = None
     """Setter labels timekpr rejected on the last policy push, reported to
@@ -115,9 +132,14 @@ def load(path: Path = DEFAULT_STATE_PATH) -> AgentState:
         # an upgrade/downgrade. Missing keys still take UserState's defaults.
         filtered = {k: v for k, v in user_raw.items() if k in known_fields}
         try:
-            state.users[username] = UserState(**filtered)
+            user_state = UserState(**filtered)
         except TypeError:
-            state.users[username] = UserState()
+            user_state = UserState()
+        # Anything but a dict here can't be re-applied; dropping it just
+        # makes the next sync fetch the payload again.
+        if not isinstance(user_state.policy_applied, dict):
+            user_state.policy_applied = None
+        state.users[username] = user_state
     return state
 
 

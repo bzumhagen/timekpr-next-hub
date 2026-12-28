@@ -84,6 +84,9 @@ class _Push:
         """Labels of the steps timekpr rejected, in call order -- reported
         to the hub so a stuck setter is visible there instead of only in
         this machine's journal."""
+        self.written: list[str] = []
+        """Labels of every step actually written (failed or not), in call
+        order -- in a repair pass, exactly the settings that had drifted."""
 
     def current(self, key: str) -> Any:
         """The device's current value for `key`, or `_UNKNOWN` when the
@@ -98,6 +101,7 @@ class _Push:
             log.debug("%s: policy push step unchanged, skipping: %s", self.username, label)
             return False
         self.applied_count += 1
+        self.written.append(label)
         if not apply():
             # Per-call label, not an aggregate: timekpr reduces every
             # failure to a bare result code, so the label is the only
@@ -108,7 +112,9 @@ class _Push:
         return True
 
 
-def _apply_policy_push(enforcer: TimekprEnforcer, username: str, policy: dict) -> _Push:
+def _apply_policy_push(
+    enforcer: TimekprEnforcer, username: str, policy: dict, *, repair: bool = False
+) -> _Push:
     """Apply a hub policy payload to the local timekpr config -- every field
     `PolicyPayload` carries, not just daily/weekly/monthly limits and
     allowed weekdays. Only the fields that differ from what timekpr
@@ -122,7 +128,14 @@ def _apply_policy_push(enforcer: TimekprEnforcer, username: str, policy: dict) -
 
     Returns the `_Push` rather than a bare bool so the caller can also
     report `.failed` upward -- a stuck setter used to be visible only in
-    this machine's journal."""
+    this machine's journal.
+
+    `repair=True` re-applies an already-applied policy to put back whatever
+    timekpr no longer holds (tick.py's `_repair_drift`). Two differences:
+    an unreadable config writes nothing at all (`.readable` is False) --
+    "push every field" is right for a new policy but would rewrite, and
+    notify, every tick while the readback keeps failing -- and the summary
+    line is left to the caller, so a clean pass every tick stays quiet."""
     daily_limits = [int(x) for x in policy["daily_limits_s"]]
     if len(daily_limits) != 7:
         log.error(
@@ -135,6 +148,9 @@ def _apply_policy_push(enforcer: TimekprEnforcer, username: str, policy: dict) -
 
     push = _Push(username, enforcer.get_applied_policy(username))
     if not push.readable:
+        if repair:
+            log.debug("%s: could not read current timekpr config -- skipping this repair pass", username)
+            return push
         log.warning("%s: could not read current timekpr config -- pushing every field", username)
 
     allowed_weekdays = policy.get("allowed_weekdays") or list(_ALL_WEEKDAYS)
@@ -185,12 +201,13 @@ def _apply_policy_push(enforcer: TimekprEnforcer, username: str, policy: dict) -
     _apply_allowed_hours(enforcer, username, policy.get("allowed_hours") or {}, push)
     _apply_playtime(enforcer, username, policy.get("playtime") or {}, push)
 
-    log.info(
-        "%s: policy push -- applied %d, skipped %d (unchanged)",
-        username,
-        push.applied_count,
-        push.skipped_count,
-    )
+    if not repair:
+        log.info(
+            "%s: policy push -- applied %d, skipped %d (unchanged)",
+            username,
+            push.applied_count,
+            push.skipped_count,
+        )
     return push
 
 

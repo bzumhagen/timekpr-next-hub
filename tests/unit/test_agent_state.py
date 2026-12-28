@@ -140,3 +140,36 @@ def test_save_and_load_round_trip_policy_push_error(tmp_path):
     state.user("alice").last_policy_push_error = "setLockoutType"
     save(state, path)
     assert load(path).users["alice"].last_policy_push_error == "setLockoutType"
+
+
+def test_save_and_load_round_trip_applied_policy_and_repair_backoff(tmp_path):
+    path = tmp_path / "state.json"
+    state = AgentState()
+    state.users["alice"] = UserState(
+        policy_applied={"weekly_limit_s": 25200, "allowed_hours": {"1": [{"hour": 0}]}},
+        drift_streak=2,
+        next_repair_utc=1798224318.5,
+    )
+    save(state, path)
+
+    loaded = load(path).users["alice"]
+    assert loaded.policy_applied == {"weekly_limit_s": 25200, "allowed_hours": {"1": [{"hour": 0}]}}
+    assert loaded.drift_streak == 2
+    assert loaded.next_repair_utc == 1798224318.5
+
+
+def test_load_defaults_applied_policy_when_state_predates_the_field(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"users": {"alice": {"policy_revision_applied": "3-abc"}}}))
+    loaded = load(path).users["alice"]
+    assert loaded.policy_applied is None
+    assert loaded.drift_streak == 0
+    assert loaded.next_repair_utc == 0.0
+
+
+def test_load_drops_an_applied_policy_that_is_not_a_dict(tmp_path):
+    """Nothing but a dict can be re-applied; anything else just means the
+    agent asks the hub for the payload again."""
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"users": {"alice": {"policy_applied": ["not", "a", "policy"]}}}))
+    assert load(path).users["alice"].policy_applied is None

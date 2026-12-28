@@ -12,6 +12,28 @@ to upgrade.
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent now keeps checking that timekpr still holds the policy it
+  applied, and puts back anything that changed. Previously, once a policy
+  was applied the agent trusted it forever: if something on the machine
+  reverted a setting afterwards — seen in practice as a user's one-day
+  allowed-hours override being replaced by their normal hours — the agent
+  kept reporting the policy as applied and the hub never resent it, so the
+  override silently didn't apply until someone fixed it by hand. The check
+  runs every poll (also while the hub is unreachable), costs one read when
+  nothing has changed, and only rewrites — and only triggers timekpr's
+  "policy changed" notification for — the settings that actually changed.
+  Each repair is logged on the machine naming the settings it put back; if
+  the same thing keeps getting reverted, the agent backs off (up to 10
+  minutes between checks) and reports it on **Devices** as
+  `drift: <setting>`. After upgrading, each agent fetches its current
+  policy from the hub once to start checking against it; no notifications
+  result unless something actually differs.
+- The agent reconnects to timekpr after timekpr's service restarts.
+  Previously every call failed from then on until the agent itself was
+  restarted.
+
 ## [0.1.2] - 2026-09-28
 
 Upgrade if any managed user's lockout type is `lock` (the default),

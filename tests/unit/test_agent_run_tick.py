@@ -9,10 +9,11 @@ harness.py module docstring for why both are worth having.)
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from timekpr_hub_agent import state as state_mod
 from timekpr_hub_agent.hubclient import DeviceRevokedError, HubUnreachableError
+from timekpr_hub_agent.policy_push import _apply_policy_push
 from timekpr_hub_agent.tick import DEFAULT_OFFLINE_CAP_S, DEFAULT_OFFLINE_GRACE_S, run_tick
 
 from tests.e2e.harness import FakeEnforcer
@@ -458,8 +459,12 @@ def test_no_repush_when_the_echoed_revision_already_matches():
     agent's perspective via what it reports on tick 2."""
     daemon = FakeTimekprDaemon(limit_today_s=3600)
     enforcer = FakeEnforcer({"alice": daemon})
+    assert _apply_policy_push(enforcer, "alice", _MINIMAL_POLICY).ok
+    enforcer.write_calls.clear()
     state = state_mod.AgentState()
-    state.users["alice"] = state_mod.UserState(policy_version_applied=1, policy_revision_applied="1-abc")
+    state.users["alice"] = state_mod.UserState(
+        policy_version_applied=1, policy_revision_applied="1-abc", policy_applied=_MINIMAL_POLICY
+    )
 
     response = _sync_response_with_policy("alice", policy_version=1, policy_revision="1-abc", policy=None)
     hub = ScriptedHub([response])
@@ -469,9 +474,10 @@ def test_no_repush_when_the_echoed_revision_already_matches():
 
     assert hub.payloads[0]["users"][0]["policy_revision_applied"] == "1-abc"
     assert hub.payloads[0]["users"][0]["policy_version_applied"] == 1
-    # Nothing changed on the enforcer -- no push happened, matching the
-    # `policy: None` in the scripted response.
-    assert "alice" not in enforcer._allowed_hours
+    # Nothing written to the enforcer -- no push happened, matching the
+    # `policy: None` in the scripted response, and the drift check found
+    # the device already matching.
+    assert enforcer.write_calls == []
 
 
 def test_repush_when_only_the_revision_changed_not_the_int_version():
@@ -552,3 +558,197 @@ def test_a_recovered_push_clears_the_reported_error():
 
     assert state.users["alice"].last_policy_push_error is None
     assert state.users["alice"].policy_revision_applied == "1-abc"
+
+
+# --- Drift repair (tick.py's `_repair_drift`) --------------------------------
+#
+# The revision gate alone trusted that a policy, once applied, stayed
+# applied. On one real machine something kept putting a user's standing
+# allowed hours back after the agent had applied a one-day override, the
+# agent still reported the override's revision, and the hub therefore never
+# resent it. These pin that every tick without a new policy re-checks
+# timekpr against the cached one and puts back only what drifted.
+
+_DAY1_OVERRIDE_DBUS = {"0": {"STARTMIN": 0, "ENDMIN": 60, "UACC": False}}
+_DAY1_REVERTED_DBUS = {"16": {"STARTMIN": 0, "ENDMIN": 60, "UACC": False}}
+_T0 = datetime(2030, 6, 17, 12, 0, 0, tzinfo=UTC)
+
+
+def _applied_alice() -> tuple[FakeEnforcer, state_mod.AgentState]:
+    """alice with `_MINIMAL_POLICY` already applied at revision 1-abc."""
+    enforcer = FakeEnforcer({"alice": FakeTimekprDaemon(limit_today_s=3600)})
+    state = state_mod.AgentState()
+    pushed = _sync_response_with_policy(
+        "alice", policy_version=1, policy_revision="1-abc", policy=_MINIMAL_POLICY
+    )
+    _tick(enforcer, ScriptedHub([pushed]), state, _T0)
+    assert state.users["alice"].policy_applied == _MINIMAL_POLICY
+    enforcer.write_calls.clear()
+    return enforcer, state
+
+
+def _settled() -> dict:
+    """The hub's answer once the device has echoed the current revision."""
+    return _sync_response_with_policy("alice", policy_version=1, policy_revision="1-abc", policy=None)
+
+
+def _tick(enforcer, hub, state, now: datetime) -> None:
+    run_tick(
+        enforcer=enforcer,
+        hub=hub,
+        state=state,
+        managed_users=["alice"],
+        agent_version="0.1.0",
+        tz_name="UTC",
+        debug_clock=True,
+        now=now,
+    )
+
+
+def _revert_day1(enforcer: FakeEnforcer) -> None:
+    enforcer._allowed_hours["alice"]["1"] = dict(_DAY1_REVERTED_DBUS)
+
+
+def test_a_reverted_setting_is_re_applied_without_a_new_policy():
+    enforcer, state = _applied_alice()
+    _revert_day1(enforcer)
+
+    _tick(enforcer, ScriptedHub([_settled()]), state, _T0 + timedelta(seconds=20))
+
+    assert enforcer._allowed_hours["alice"]["1"] == _DAY1_OVERRIDE_DBUS
+    # Only the drifted setting -- every other write is a needless popup.
+    assert enforcer.write_calls == ["set_allowed_hours"]
+    assert state.users["alice"].drift_streak == 1
+    assert state.users["alice"].policy_revision_applied == "1-abc"
+
+
+def test_a_clean_check_writes_nothing():
+    enforcer, state = _applied_alice()
+
+    for i in range(1, 4):
+        _tick(enforcer, ScriptedHub([_settled()]), state, _T0 + timedelta(seconds=20 * i))
+
+    assert enforcer.write_calls == []
+    assert state.users["alice"].drift_streak == 0
+
+
+def test_an_unreadable_config_repairs_nothing():
+    """Can't tell what drifted, so it must not fall back to "push every
+    field" the way a new policy does -- that would rewrite, and notify,
+    every tick for as long as the readback keeps failing."""
+    enforcer, state = _applied_alice()
+    _revert_day1(enforcer)
+    enforcer._read_fails = True
+
+    _tick(enforcer, ScriptedHub([_settled()]), state, _T0 + timedelta(seconds=20))
+
+    assert enforcer.write_calls == []
+    assert state.users["alice"].drift_streak == 0
+
+
+def test_drift_that_keeps_coming_back_backs_off_and_is_reported():
+    enforcer, state = _applied_alice()
+    user = state.users["alice"]
+    t = _T0
+
+    # 1st repair: re-checked on the very next tick.
+    _revert_day1(enforcer)
+    t += timedelta(seconds=20)
+    _tick(enforcer, ScriptedHub([_settled()]), state, t)
+    assert user.drift_streak == 1
+    assert user.last_policy_push_error is None
+
+    # 2nd in a row: now wait 60s before checking again.
+    _revert_day1(enforcer)
+    t += timedelta(seconds=20)
+    _tick(enforcer, ScriptedHub([_settled()]), state, t)
+    assert user.drift_streak == 2
+
+    _revert_day1(enforcer)
+    enforcer.write_calls.clear()
+    _tick(enforcer, ScriptedHub([_settled()]), state, t + timedelta(seconds=20))
+    assert enforcer.write_calls == [], "still inside the back-off window"
+    assert enforcer._allowed_hours["alice"]["1"] == _DAY1_REVERTED_DBUS
+
+    # 3rd in a row: repaired, and reported to the hub on the next sync.
+    t += timedelta(seconds=61)
+    _tick(enforcer, ScriptedHub([_settled()]), state, t)
+    assert user.drift_streak == 3
+    assert user.last_policy_push_error == "drift: setAllowedHours(day=1)"
+    hub = ScriptedHub([_settled()])
+    _tick(enforcer, hub, state, t + timedelta(seconds=20))
+    assert hub.payloads[0]["users"][0]["policy_push_error"] == "drift: setAllowedHours(day=1)"
+
+    # Once a check finds everything in place, the streak and report clear.
+    t += timedelta(seconds=121)
+    _tick(enforcer, ScriptedHub([_settled()]), state, t)
+    assert user.drift_streak == 0
+    assert user.next_repair_utc == 0.0
+    assert user.last_policy_push_error is None
+
+
+def test_a_rejected_repair_reports_the_setter():
+    enforcer, state = _applied_alice()
+    enforcer._weekly_limits["alice"] = 1
+    enforcer.set_time_limit_for_week = lambda *_a, **_kw: False
+
+    _tick(enforcer, ScriptedHub([_settled()]), state, _T0 + timedelta(seconds=20))
+
+    assert state.users["alice"].last_policy_push_error == "setTimeLimitForWeek"
+    # The policy itself is unchanged, so neither is what the hub is told
+    # was applied.
+    assert state.users["alice"].policy_revision_applied == "1-abc"
+
+
+def test_a_new_policy_resets_the_drift_streak():
+    enforcer, state = _applied_alice()
+    state.users["alice"].drift_streak = 4
+    state.users["alice"].next_repair_utc = (_T0 + timedelta(minutes=10)).timestamp()
+
+    changed = dict(_MINIMAL_POLICY, weekly_limit_s=30000)
+    pushed = _sync_response_with_policy("alice", policy_version=2, policy_revision="2-xyz", policy=changed)
+    _tick(enforcer, ScriptedHub([pushed]), state, _T0 + timedelta(seconds=20))
+
+    assert state.users["alice"].policy_applied == changed
+    assert state.users["alice"].drift_streak == 0
+    assert state.users["alice"].next_repair_utc == 0.0
+
+
+def test_drift_is_repaired_while_the_hub_is_unreachable():
+    enforcer, state = _applied_alice()
+    _revert_day1(enforcer)
+
+    _tick(enforcer, ScriptedHub([HubUnreachableError]), state, _T0 + timedelta(seconds=20))
+
+    assert enforcer._allowed_hours["alice"]["1"] == _DAY1_OVERRIDE_DBUS
+
+
+def test_observe_mode_never_repairs():
+    enforcer, state = _applied_alice()
+    _revert_day1(enforcer)
+    observe = _settled()
+    observe["users"][0]["enforcement"] = "observe"
+
+    _tick(enforcer, ScriptedHub([observe]), state, _T0 + timedelta(seconds=20))
+
+    assert enforcer.write_calls == []
+    assert enforcer._allowed_hours["alice"]["1"] == _DAY1_REVERTED_DBUS
+
+
+def test_without_a_cached_policy_the_agent_asks_for_it_again():
+    """A state.json from before `policy_applied` existed has a revision but
+    nothing to check against. Reporting an empty revision makes the hub
+    resend the payload; a device that already matches applies it with zero
+    writes."""
+    enforcer, state = _applied_alice()
+    state.users["alice"].policy_applied = None
+
+    resend = _sync_response_with_policy(
+        "alice", policy_version=1, policy_revision="1-abc", policy=_MINIMAL_POLICY
+    )
+    hub = ScriptedHub([resend])
+    _tick(enforcer, hub, state, _T0 + timedelta(seconds=20))
+
+    assert hub.payloads[0]["users"][0]["policy_revision_applied"] == ""
+    assert state.users["alice"].policy_applied == _MINIMAL_POLICY
+    assert enforcer.write_calls == []

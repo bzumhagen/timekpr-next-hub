@@ -12,6 +12,14 @@ to upgrade.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-28
+
+Upgrade if a one-day allowed-hours override (or any other setting) has
+sometimes not taken effect on a machine until it was fixed by hand, or if
+an agent stopped applying anything after timekpr's service restarted.
+Agents only: the hub is unchanged, but upgrade it too to keep the
+versions matched.
+
 ### Fixed
 
 - The agent now keeps checking that timekpr still holds the policy it
@@ -147,7 +155,8 @@ machine they use, instead of `timekpr-next` tracking each one separately.
 - Anyone with `sudo` on a managed machine can stop the agent. The hub UI
   flags a device that stops checking in; it can't prevent it.
 
-[Unreleased]: https://github.com/bzumhagen/timekpr-next-hub/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/bzumhagen/timekpr-next-hub/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/bzumhagen/timekpr-next-hub/releases/tag/v0.1.3
 [0.1.2]: https://github.com/bzumhagen/timekpr-next-hub/releases/tag/v0.1.2
 [0.1.1]: https://github.com/bzumhagen/timekpr-next-hub/releases/tag/v0.1.1
 [0.1.0]: https://github.com/bzumhagen/timekpr-next-hub/releases/tag/v0.1.0
